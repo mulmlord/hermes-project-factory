@@ -16,13 +16,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
+      - run: pip install --no-index -e .
       - run: docker image pull python:3.11-slim
       # No inference server here: the suite drives the whole state machine
       # against a stub model. The runner does have a docker daemon, so the
       # sandbox and research-fetch tests that need a container run for real:
       # HERMES_REQUIRE_DOCKER turns a missing daemon into a failure, because
       # those tests skipping is what left the container path unverified.
-      - run: pytest -q -rs
+      - run: python -m hermes.testkit -q -rs
         env:
           HERMES_REQUIRE_DOCKER: "1"

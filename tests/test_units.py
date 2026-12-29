@@ -1385,6 +1385,75 @@ def test_a_losing_candidate_is_rolled_back(tmp_path):
     assert verification.passed and change.written == ["src/b.py"]
 
 
+def _rejecting_race(tmp_path, payloads):
+    """Race *payloads* against a gate that rejects all of them."""
+    sandbox = Sandbox(tmp_path / "work", {"runtime": "local", "timeout": 5})
+    sandbox.write("src/a.py", "original\n")
+    sandbox.write("src/old.py", "old\n")
+    gated = []
+
+    def gate(change):
+        gated.append((change, sandbox.read("src/a.py")))
+        number = len(gated)
+        return SimpleNamespace(passed=False, gates=[], report=lambda: str(number))
+
+    log = Logger(tmp_path / "log.jsonl", quiet=True)
+    change, verification = _race(sandbox, payloads, gate,
+                                 SimpleNamespace(id="T001"), log)
+    records = [json.loads(line)
+               for line in (tmp_path / "log.jsonl").read_text().splitlines()]
+    skipped = [(r["ticket"], r["candidate"]) for r in records
+               if r["event"] == "ticket.candidate_skipped"]
+    return SimpleNamespace(sandbox=sandbox, gated=gated, change=change,
+                           verification=verification, skipped=skipped)
+
+
+_SAME = {"files": [{"path": "src/a.py", "content": "new\n"}]}
+
+
+def test_an_identical_pair_is_gated_once(tmp_path):
+    """The same effect counts, however the payload spelled it."""
+    edit = {"edits": [{"path": "src/a.py", "find": "original", "replace": "new"}]}
+    race = _rejecting_race(tmp_path, [_SAME, edit])
+    assert len(race.gated) == 1
+    assert race.skipped == [("T001", 2)]
+
+
+def test_an_identical_last_candidate_stays_with_the_earlier_verdict(tmp_path):
+    payload = {**_SAME, "delete": ["src/old.py"]}
+    race = _rejecting_race(tmp_path, [payload, payload])
+    assert len(race.gated) == 1
+    assert race.verification.report() == "1"
+    assert race.change is not race.gated[0][0]
+    assert race.change.written == ["src/a.py"]
+    assert race.change.deleted == ["src/old.py"]
+    assert race.sandbox.read("src/a.py") == "new\n"
+    assert not race.sandbox.resolve("src/old.py").exists()
+    assert race.skipped == [("T001", 2)]
+
+
+def test_a_repeated_candidate_is_rolled_back(tmp_path):
+    other = {"files": [{"path": "src/b.py", "content": "other\n"}]}
+    race = _rejecting_race(tmp_path, [_SAME, _SAME, other])
+    assert [seen for _, seen in race.gated] == ["new\n", "original\n"]
+    assert race.change.written == ["src/b.py"]
+    assert race.verification.report() == "2"
+    assert race.skipped == [("T001", 2)]
+
+
+@testkit.mark.parametrize("first, second", [
+    ({**_SAME, "commands": ["true"]}, {**_SAME, "commands": ["false"]}),
+    (_SAME, {"files": [{"path": "src/a.py", "content": "else\n"}]}),
+    (_SAME, {"files": [{"path": "src/a.py", "content": "new\r\n"}]}),
+    (_SAME, {**_SAME, "delete": ["src/old.py"]}),
+    (_SAME, {**_SAME, "dependencies": ["left-pad"]}),
+])
+def test_a_differing_candidate_is_gated(tmp_path, first, second):
+    race = _rejecting_race(tmp_path, [first, second])
+    assert len(race.gated) == 2
+    assert race.skipped == []
+
+
 def test_snapshot_restores_a_file_that_did_not_exist(tmp_path):
     sandbox = Sandbox(tmp_path, {"runtime": "local", "timeout": 5})
     saved = snapshot_files(sandbox, ["src/new.py"])

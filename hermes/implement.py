@@ -792,15 +792,32 @@ def _propose(agents, sandbox, state, ticket, tree_fn, instructions, failure, pri
     return payloads
 
 
+def _effect(sandbox: Sandbox, change: Change) -> tuple:
+    """What applying a candidate did, comparable across payload formats.
+
+    Contents are read as bytes, so that line endings count, and have to be read
+    before the gate runs: its commands may alter the workspace.
+    """
+    contents = set()
+    for path in change.written:
+        target = sandbox.resolve(path)
+        # A payload can write a file and delete it again.
+        contents.add((path, target.read_bytes() if target.is_file() else None))
+    return (frozenset(contents), frozenset(change.deleted),
+            tuple(change.dependencies), tuple(change.commands))
+
+
 def _race(sandbox: Sandbox, payloads: list[dict], gate, ticket, log: Logger):
     """Apply candidates until one passes the gates; leave the last one in place.
 
     Verification is the exact, cheap-to-trust judge that a weak local model
     lacks, so the second sample only has to be right often enough to beat the
     cost of running the gates again. A loser's files are rolled back so the
-    next candidate starts from the same workspace the first one saw.
+    next candidate starts from the same workspace the first one saw. One that
+    has the same effect as an earlier loser is not gated again.
     """
     change = verification = None
+    rejected: dict[tuple, Verification] = {}
     for index, payload in enumerate(payloads):
         saved = snapshot(sandbox, targets_of(payload))
         change = apply_change(sandbox, payload, log=log)
@@ -809,11 +826,19 @@ def _race(sandbox: Sandbox, payloads: list[dict], gate, ticket, log: Logger):
             if last:
                 break
             continue
-        verification = gate(change)
-        if verification.passed or last:
-            break
-        log.info("ticket.candidate_rejected", ticket=ticket.id, candidate=index + 1,
-                 gates=verification.report()[:200])
+        effect = _effect(sandbox, change)
+        if effect in rejected:
+            log.info("ticket.candidate_skipped", ticket=ticket.id, candidate=index + 1)
+            if last:
+                verification = rejected[effect]
+                break
+        else:
+            verification = gate(change)
+            if verification.passed or last:
+                break
+            rejected[effect] = verification
+            log.info("ticket.candidate_rejected", ticket=ticket.id, candidate=index + 1,
+                     gates=verification.report()[:200])
         restore(sandbox, saved)
     return change, verification
 
